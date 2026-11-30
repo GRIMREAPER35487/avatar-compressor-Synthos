@@ -32,7 +32,7 @@ Analyzes and compresses avatar textures based on their complexity.
 
 ## Requirements
 
-- Unity 2022.3.22f1 (VRChat specified version)
+- Unity 2022.3.22f1 (VRChat specified version). Unity 6 works too, except for [Keep under the mobile size limit](#mobile-size-limit).
 - VRChat SDK Avatars 3.10.0 or later
 - [VRCFury](https://vrcfury.com/) 1.1298.0 or later
 - Synthos Texture Analysis (installed automatically, same version as this package)
@@ -86,6 +86,13 @@ The same section has **Avoid banding and blocky edges** (on). When the compresso
 - the rest of the avatar viewed from **Body view distance** (30 cm: looking at your hands or a close-up photo).
 
 On its own it only ever makes a texture smaller than the detail analysis would, and frozen textures keep their settings. **Keep detail where it is visible** (on) adds the other direction: a detailed texture whose surface is already less sharp than it needs (usually skin and clothing, which score low on detail because they are smooth) is not shrunk further by the detail analysis. Textures that score below the low-detail threshold keep visible detail in proportion to their score (a texture just under it keeps nearly all of it), so only flat colors and similar textures shrink freely. Min Divisor still applies. Matcaps, ramps, gradients, decals, flipbooks, textures on other UV sets and textures only used through animations are not limited. The preview shows each texture's pixels per cm before and after.
+
+## Mobile Size Limit
+
+**Keep under the mobile size limit** (Android and iOS uploads) works out the avatar's download and uncompressed size before compressing. If it would go over VRChat's mobile limits (10 MiB download, 40 MiB uncompressed), it lowers Max Resolution step by step until the avatar fits. Avatars that already fit are compressed as usual. It adds about 10 seconds to each upload, and if the avatar still can't fit, it warns you that VRChat may refuse the upload. **Estimate upload size** in the preview shows the predicted sizes without uploading.
+
+> [!NOTE]
+> **Not available on Unity 6 yet.** The size calculation is only trained on Unity 2022.3 builds, so on Unity 6 the option is greyed out and skipped, and textures are compressed with your other settings as usual. Everything else in the compressor works on Unity 6.
 
 ## Recommended
 
