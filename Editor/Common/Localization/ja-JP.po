@@ -365,6 +365,9 @@ msgstr "モバイルのサイズ上限に収める"
 msgid "TextureCompressor:prop:keepUnderSizeLimit:tooltip"
 msgstr "Android と iOS のアップロード時に、アバターのダウンロードサイズと非圧縮サイズを計算し、VRChat のモバイル上限（10 MiB / 40 MiB、余裕 1% / 0.1%）を超える場合は、収まるまで圧縮前に Max Resolution を段階的に下げます。すでに収まるアバターは通常どおり圧縮されます。アップロードごとに約 10 秒かかります。収まらない場合は警告を出してアップロードを続けます。"
 
+msgid "TextureCompressor:message:sizeLimitUnsupportedUnity"
+msgstr "「モバイルのサイズ上限に収める」はまだ Unity {0} に対応していません。サイズ計算は Unity 2022.3 のビルドでのみ調整されているため、この機能はスキップされ、テクスチャは通常どおり設定に従って圧縮されます。"
+
 msgid "TextureCompressor:label:textureFilters"
 msgstr "テクスチャフィルター"
 

@@ -91,19 +91,37 @@ namespace dev.limitex.avatar.compressor.editor.texture.ui
                 ),
                 config.StripUnusedMaterialProperties
             );
-            bool keepUnder = EditorGUILayout.ToggleLeft(
-                AvatarCompressorLocalization.Content(
-                    "TextureCompressor:prop:keepUnderSizeLimit",
-                    "TextureCompressor:prop:keepUnderSizeLimit:tooltip"
-                ),
-                config.KeepUnderSizeLimit
-            );
+            // The size calculator's type table and download calibration come from Unity 2022.3
+            // builds; on other versions (Unity 6) the build hook skips the plan. Leave the toggle
+            // usable while it's on so it can be turned off.
+            bool sizeLimitSupported = Application.unityVersion.StartsWith("2022.3.");
+            bool keepUnder;
+            using (new EditorGUI.DisabledScope(!sizeLimitSupported && !config.KeepUnderSizeLimit))
+            {
+                keepUnder = EditorGUILayout.ToggleLeft(
+                    AvatarCompressorLocalization.Content(
+                        "TextureCompressor:prop:keepUnderSizeLimit",
+                        "TextureCompressor:prop:keepUnderSizeLimit:tooltip"
+                    ),
+                    config.KeepUnderSizeLimit
+                );
+            }
             if (EditorGUI.EndChangeCheck())
             {
                 Undo.RecordObject(config, "Change Material Cleanup");
                 config.StripUnusedMaterialProperties = strip;
                 config.KeepUnderSizeLimit = keepUnder;
                 EditorUtility.SetDirty(config);
+            }
+            if (!sizeLimitSupported)
+            {
+                EditorGUILayout.HelpBox(
+                    AvatarCompressorLocalization.Tr(
+                        "TextureCompressor:message:sizeLimitUnsupportedUnity",
+                        Application.unityVersion
+                    ),
+                    MessageType.Warning
+                );
             }
         }
 

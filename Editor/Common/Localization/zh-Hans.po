@@ -365,6 +365,9 @@ msgstr "保持在移动端大小上限内"
 msgid "TextureCompressor:prop:keepUnderSizeLimit:tooltip"
 msgstr "Android 和 iOS 上传时计算模型的下载大小和未压缩大小，若会超过 VRChat 移动端上限（10 MiB / 40 MiB，留 1% / 0.1% 余量），则在压缩前逐步降低 Max Resolution 直到符合。已符合的模型照常压缩。每次上传会多花约 10 秒；若无法符合，会发出警告并继续上传。"
 
+msgid "TextureCompressor:message:sizeLimitUnsupportedUnity"
+msgstr "“保持在移动端大小限制以内”尚不兼容 Unity {0}：大小计算仅针对 Unity 2022.3 的构建进行了训练，因此会被跳过，纹理将照常按你的设置压缩。"
+
 msgid "TextureCompressor:label:textureFilters"
 msgstr "纹理过滤器"
 

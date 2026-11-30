@@ -366,6 +366,9 @@ msgstr "Keep under the mobile size limit"
 msgid "TextureCompressor:prop:keepUnderSizeLimit:tooltip"
 msgstr "Android and iOS uploads: calculates the avatar's download and uncompressed size and, if it would go over VRChat's mobile limits (10 MiB / 40 MiB, with a 1% / 0.1% margin), lowers Max Resolution step by step until it fits before compressing. Avatars that already fit are compressed as usual. Adds about 10 seconds to each upload; if it can't fit, the upload continues with a warning."
 
+msgid "TextureCompressor:message:sizeLimitUnsupportedUnity"
+msgstr "Keep under the mobile size limit isn't compatible with Unity {0} yet: the size calculation is only trained on Unity 2022.3 builds, so it is skipped and textures are compressed with your settings as usual."
+
 msgid "TextureCompressor:label:textureFilters"
 msgstr "Texture Filters"
 
