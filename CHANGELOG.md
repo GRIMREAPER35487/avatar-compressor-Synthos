@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **lilToon alpha-mask bake could make a mesh invisible** - The bake writes the alpha mask into the main texture and turns the mask off, after which lilToon multiplies the result by the main color's alpha. That only matches the original in Multiply mode or when the main color's alpha is 1: in Replace mode with a main color of (0,0,0,0), the mesh disappeared. Replace mode now sets the main color's alpha to 1 after baking (Replace never read it, so nothing changes), Add and Subtract are no longer baked when the main color's alpha isn't 1, and when the main color is animated only Multiply is baked. From upstream (Limitex/avatar-compressor#127).
+- **DXT5/BC7 normal maps could come out flat** - A readable normal map imported as DXT5 or BC7 (or a copy of one a build tool swapped in) could be taken for an RGB normal map, because Unity's import copies G into B instead of padding B to 1 like the detector expected. The layout detection now recognizes that pattern too, also for normal maps with gentle surface detail. This also fixes the same detection in other tools that use the shared texture analysis package. From upstream (Limitex/avatar-compressor#128, #130).
+
 ## [1.4.2] - 2026-11-29
 
 ### Changed
