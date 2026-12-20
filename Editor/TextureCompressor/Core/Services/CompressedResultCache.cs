@@ -22,7 +22,11 @@ namespace dev.limitex.avatar.compressor.editor.texture
     /// </remarks>
     internal static class CompressedResultCache
     {
-        // Bump when what a result depends on changes in a way the key can't see.
+        // The cache's own version, not the package's, so updating the package keeps the cache.
+        // Bump it when a release changes the entry file layout, or what the same texture and
+        // settings compress to (resizing, the banding check, normal map prep, format choice,
+        // including those parts in the texture analysis package). Settings, the texture itself,
+        // its import settings and the Unity version are already in the key.
         private const int Version = 1;
         private const string Magic = "LACR";
 
@@ -45,29 +49,6 @@ namespace dev.limitex.avatar.compressor.editor.texture
             public TextureFormat Format;
             public bool Linear;
             public byte[] Data;
-        }
-
-        private static string s_packageVersion;
-
-        private static string PackageVersion
-        {
-            get
-            {
-                if (s_packageVersion == null)
-                {
-                    try
-                    {
-                        s_packageVersion =
-                            UnityEditor.PackageManager.PackageInfo.FindForAssembly(typeof(CompressedResultCache).Assembly)?.version
-                            ?? "dev";
-                    }
-                    catch (Exception)
-                    {
-                        s_packageVersion = "dev";
-                    }
-                }
-                return s_packageVersion;
-            }
         }
 
         /// <summary>
@@ -94,7 +75,7 @@ namespace dev.limitex.avatar.compressor.editor.texture
         internal static string Key(params object[] parts)
         {
             var sb = new StringBuilder();
-            sb.Append(Version).Append('\n').Append(PackageVersion).Append('\n').Append(Application.unityVersion);
+            sb.Append(Version).Append('\n').Append(Application.unityVersion);
             foreach (var part in parts)
             {
                 sb.Append('\n');
