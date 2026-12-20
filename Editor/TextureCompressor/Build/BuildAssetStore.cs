@@ -144,8 +144,28 @@ namespace dev.limitex.avatar.compressor.editor.texture
             if (obj == null || EditorUtility.IsPersistent(obj) || IsUnsaveable(obj))
                 return;
 
+            // Textures and materials share one file per build: each file of its own is written
+            // and imported on the spot (~45 ms each, ~1.5 s for a typical avatar), sub-assets
+            // are written once by the build's final save.
+            if (obj is Texture2D || obj is Material)
+            {
+                if (_shared == null)
+                {
+                    AssetDatabase.CreateAsset(obj, NextPath("BuildAssets", GetExtension(obj)));
+                    _shared = obj;
+                }
+                else
+                {
+                    AssetDatabase.AddObjectToAsset(obj, _shared);
+                }
+                return;
+            }
+
             AssetDatabase.CreateAsset(obj, NextPath(obj.name, GetExtension(obj)));
         }
+
+        /// <summary>The main asset of this build's shared texture and material file.</summary>
+        private Object _shared;
 
         /// <summary>
         /// Copies an asset (including its embedded sub-assets, e.g. the state machines of an
