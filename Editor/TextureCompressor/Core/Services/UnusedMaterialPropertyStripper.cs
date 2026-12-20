@@ -1,4 +1,7 @@
+using System;
 using System.Collections.Generic;
+using System.Text;
+using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEngine;
 
@@ -44,6 +47,28 @@ namespace dev.limitex.avatar.compressor.editor.texture
 
             var keep = DeclaredProperties(material.shader);
 
+            // Fast path: the material as JSON in one native call, filtered as text, read back in
+            // one call. Going through SerializedProperty took about 175 ms for a material with
+            // ~5000 leftover properties.
+            try
+            {
+                if (UseJson)
+                {
+                    string json = EditorJsonUtility.ToJson(material);
+                    string pruned = PruneJson(json, keep, out int count);
+                    if (pruned != null)
+                    {
+                        if (count > 0)
+                            EditorJsonUtility.FromJsonOverwrite(pruned, material);
+                        return count;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // Falls back to the slower way below
+            }
+
             using var serialized = new SerializedObject(material);
             int removed =
                 Prune(serialized.FindProperty("m_SavedProperties.m_Floats"), keep, PropertyKind.Float)
@@ -67,6 +92,61 @@ namespace dev.limitex.avatar.compressor.editor.texture
             return Removable(serialized.FindProperty("m_SavedProperties.m_Floats"), keep, 4)
                 + Removable(serialized.FindProperty("m_SavedProperties.m_Colors"), keep, 16)
                 + Removable(serialized.FindProperty("m_SavedProperties.m_Ints"), keep, 4);
+        }
+
+        /// <summary>Test seam: false always takes the SerializedProperty path.</summary>
+        internal static bool UseJson = true;
+
+        // One saved entry: {"first":"_Name","second":<number or {"r":..,"g":..,"b":..,"a":..}>}
+        private static readonly Regex Entry = new Regex(
+            @"\G\{""first"":""(?<name>[^""\\]*)"",""second"":(?:\{[^{}]*\}|[^,{}\[\]]+)\}",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant
+        );
+
+        /// <summary>
+        /// Removes the undeclared entries from the float, color and int arrays of a material's
+        /// JSON. Null when the JSON isn't laid out as expected (the caller then uses
+        /// SerializedProperty instead).
+        /// </summary>
+        private static string PruneJson(string json, HashSet<string> keep, out int removed)
+        {
+            removed = 0;
+            int saved = json.IndexOf("\"m_SavedProperties\":{", StringComparison.Ordinal);
+            if (saved < 0)
+                return null;
+            foreach (string key in new[] { "\"m_Floats\":[", "\"m_Colors\":[", "\"m_Ints\":[" })
+            {
+                int start = json.IndexOf(key, saved, StringComparison.Ordinal);
+                if (start < 0)
+                    continue; // an older material without this array
+                start += key.Length;
+
+                var kept = new StringBuilder(json.Length / 4);
+                int pos = start;
+                while (pos < json.Length && json[pos] != ']')
+                {
+                    var match = Entry.Match(json, pos);
+                    if (!match.Success)
+                        return null;
+                    if (keep.Contains(match.Groups["name"].Value))
+                    {
+                        if (kept.Length > 0)
+                            kept.Append(',');
+                        kept.Append(json, match.Index, match.Length);
+                    }
+                    else
+                    {
+                        removed++;
+                    }
+                    pos = match.Index + match.Length;
+                    if (pos < json.Length && json[pos] == ',')
+                        pos++;
+                }
+                if (pos >= json.Length)
+                    return null;
+                json = json.Substring(0, start) + kept + json.Substring(pos);
+            }
+            return json;
         }
 
         private static long Removable(SerializedProperty array, HashSet<string> keep, int valueBytes)
