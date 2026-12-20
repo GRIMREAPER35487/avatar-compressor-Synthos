@@ -2,7 +2,8 @@
     "name": "Synthos.TextureAnalysis.Editor",
     "rootNamespace": "Synthos.TextureAnalysis",
     "references": [
-        "Synthos.TextureAnalysis"
+        "Synthos.TextureAnalysis",
+        "Unity.Burst"
     ],
     "includePlatforms": [
         "Editor"
@@ -13,6 +14,12 @@
     "precompiledReferences": [],
     "autoReferenced": false,
     "defineConstraints": [],
-    "versionDefines": [],
+    "versionDefines": [
+        {
+            "name": "com.unity.burst",
+            "expression": "1.8.0",
+            "define": "SYNTHOS_BURST"
+        }
+    ],
     "noEngineReferences": false
 }

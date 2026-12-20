@@ -123,9 +123,13 @@ namespace dev.limitex.avatar.compressor.editor.texture
 
         private static void Compress(GameObject avatarRoot, TextureCompressor config)
         {
-            BuildAssetStore.CleanupUnused();
+            CompressorTiming.Begin();
+            using (CompressorTiming.Measure("cleanup"))
+                BuildAssetStore.CleanupUnused();
 
-            var sizePlan = config.KeepUnderSizeLimit ? PlanSizeLimit(avatarRoot, config) : null;
+            AvatarSizeCheck.FitPlan sizePlan;
+            using (CompressorTiming.Measure("size plan"))
+                sizePlan = config.KeepUnderSizeLimit ? PlanSizeLimit(avatarRoot, config) : null;
 
             using (ReplacedObjectRegistry.BeginScope())
             {
@@ -187,6 +191,7 @@ namespace dev.limitex.avatar.compressor.editor.texture
                 // Save textures, then the materials that use them, so every generated object
                 // survives the SDK saving the avatar as a prefab. This covers lilToon bakes that
                 // were not compressed as well as compressed textures.
+                var saveTimer = CompressorTiming.Measure("save assets");
                 var liveTextures = LilToonTextureBaker.CollectLiveTextures(clonedMaterials.Values);
                 foreach (var texture in liveTextures.Concat(processedTextures.Values))
                 {
@@ -194,13 +199,17 @@ namespace dev.limitex.avatar.compressor.editor.texture
                         MarkNonReadable(texture);
                     store.Persist(texture);
                 }
-                if (config.StripUnusedMaterialProperties)
-                    StripUnusedProperties(clonedMaterials.Values);
-                foreach (var material in clonedMaterials.Values)
-                    store.Persist(material);
+                saveTimer.Dispose();
+                using (CompressorTiming.Measure("strip properties"))
+                    if (config.StripUnusedMaterialProperties)
+                        StripUnusedProperties(clonedMaterials.Values);
+                using (CompressorTiming.Measure("save assets"))
+                    foreach (var material in clonedMaterials.Values)
+                        store.Persist(material);
 
                 var remapper = new AnimationReferenceRemapper(processedTextures, clonedMaterials, store);
-                remapper.Apply(avatarRoot);
+                using (CompressorTiming.Measure("animation remap"))
+                    remapper.Apply(avatarRoot);
                 if (sizePlan != null)
                 {
                     sizePlan.UnremappedControllers = remapper.UnremappedControllers;
@@ -210,8 +219,11 @@ namespace dev.limitex.avatar.compressor.editor.texture
                 // Must run after the remapping above: baked textures can be processedTextures keys.
                 lilToonBaker?.DestroyOrphanedBakes(clonedMaterials.Values);
 
-                AssetDatabase.SaveAssets();
+                using (CompressorTiming.Measure("save assets"))
+                    AssetDatabase.SaveAssets();
             }
+            if (AvatarCompressorPreferences.EnableLogging)
+                Debug.Log("[Texture Compressor] Timing " + CompressorTiming.Summary());
 
             // Measured by SizeCheckBuildHook once every other build step has run: later steps
             // still change the avatar (at this point it is about 1 MB larger than the upload)

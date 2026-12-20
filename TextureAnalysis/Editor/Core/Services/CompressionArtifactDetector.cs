@@ -1,6 +1,10 @@
 using System;
 using System.Collections.Generic;
+#if SYNTHOS_BURST
+using Unity.Burst;
+#endif
 using Unity.Collections;
+using Unity.Jobs;
 using UnityEditor;
 using UnityEngine;
 
@@ -307,60 +311,35 @@ namespace Synthos.TextureAnalysis
         )
         {
             var candidates = new List<(float Smooth, int X, int Y)>();
-            int pairsPerTile = 2 * TileSize * (TileSize - 1);
-
-            for (int tileY = 0; tileY + TileSize <= height; tileY += TileSize)
+            int columns = width / TileSize;
+            int rows = height / TileSize;
+            if (columns > 0 && rows > 0)
             {
-                for (int tileX = 0; tileX + TileSize <= width; tileX += TileSize)
+                // One score per tile, in row order; below zero = not a candidate
+                var scores = new NativeArray<float>(columns * rows, Allocator.TempJob);
+                try
                 {
-                    int smoothPairs = 0;
-                    int transparent = 0;
-                    int minR = 255,
-                        minG = 255,
-                        minB = 255;
-                    int maxR = 0,
-                        maxG = 0,
-                        maxB = 0;
-
-                    for (int y = 0; y < TileSize; y++)
+                if (!BurstKernels.Run(() =>
+                    new TileJob
                     {
-                        int row = (tileY + y) * width + tileX;
-                        for (int x = 0; x < TileSize; x++)
-                        {
-                            var c = pixels[row + x];
-                            if (c.a < 128)
-                                transparent++;
-                            if (c.r < minR)
-                                minR = c.r;
-                            if (c.g < minG)
-                                minG = c.g;
-                            if (c.b < minB)
-                                minB = c.b;
-                            if (c.r > maxR)
-                                maxR = c.r;
-                            if (c.g > maxG)
-                                maxG = c.g;
-                            if (c.b > maxB)
-                                maxB = c.b;
-
-                            if (x + 1 < TileSize && MaxDelta(c, pixels[row + x + 1]) <= SmoothDelta)
-                                smoothPairs++;
-                            if (
-                                y + 1 < TileSize
-                                && MaxDelta(c, pixels[row + x + width]) <= SmoothDelta
-                            )
-                                smoothPairs++;
-                        }
-                    }
-
-                    // Color errors in mostly transparent tiles cannot be seen.
-                    if (transparent > TileSize * TileSize / 4)
-                        continue;
-
-                    int range = Math.Max(maxR - minR, Math.Max(maxG - minG, maxB - minB));
-                    float smooth = smoothPairs / (float)pairsPerTile;
-                    if (smooth >= MinSmoothPairFraction && range >= MinTileRange)
-                        candidates.Add((smooth, tileX, tileY));
+                        Pixels = pixels,
+                        Width = width,
+                        Columns = columns,
+                        Scores = scores,
+                    }.Schedule(scores.Length, 8).Complete()))
+                {
+                    for (int t = 0; t < scores.Length; t++)
+                        scores[t] = ScoreTile(pixels, width, (t % columns) * TileSize, (t / columns) * TileSize);
+                }
+                for (int t = 0; t < scores.Length; t++)
+                {
+                    if (scores[t] >= 0f)
+                        candidates.Add((scores[t], (t % columns) * TileSize, (t / columns) * TileSize));
+                }
+                }
+                finally
+                {
+                    scores.Dispose();
                 }
             }
 
@@ -370,6 +349,78 @@ namespace Synthos.TextureAnalysis
             for (int i = 0; i < candidates.Count && i < MaxTiles; i++)
                 tiles.Add((candidates[i].X, candidates[i].Y));
             return tiles;
+        }
+
+        /// <summary>
+        /// How smooth one tile is (the share of smooth neighbour pairs), or -1 when it is not
+        /// a candidate. Shared by the job and the plain loop.
+        /// </summary>
+        private static float ScoreTile(NativeArray<Color32> pixels, int width, int tileX, int tileY)
+        {
+            int pairsPerTile = 2 * TileSize * (TileSize - 1);
+            int smoothPairs = 0;
+            int transparent = 0;
+            int minR = 255,
+                minG = 255,
+                minB = 255;
+            int maxR = 0,
+                maxG = 0,
+                maxB = 0;
+
+            for (int y = 0; y < TileSize; y++)
+            {
+                int row = (tileY + y) * width + tileX;
+                for (int x = 0; x < TileSize; x++)
+                {
+                    var c = pixels[row + x];
+                    if (c.a < 128)
+                        transparent++;
+                    if (c.r < minR)
+                        minR = c.r;
+                    if (c.g < minG)
+                        minG = c.g;
+                    if (c.b < minB)
+                        minB = c.b;
+                    if (c.r > maxR)
+                        maxR = c.r;
+                    if (c.g > maxG)
+                        maxG = c.g;
+                    if (c.b > maxB)
+                        maxB = c.b;
+
+                    if (x + 1 < TileSize && MaxDelta(c, pixels[row + x + 1]) <= SmoothDelta)
+                        smoothPairs++;
+                    if (y + 1 < TileSize && MaxDelta(c, pixels[row + x + width]) <= SmoothDelta)
+                        smoothPairs++;
+                }
+            }
+
+            // Color errors in mostly transparent tiles cannot be seen.
+            if (transparent > TileSize * TileSize / 4)
+                return -1f;
+
+            int range = Math.Max(maxR - minR, Math.Max(maxG - minG, maxB - minB));
+            float smooth = smoothPairs / (float)pairsPerTile;
+            return smooth >= MinSmoothPairFraction && range >= MinTileRange ? smooth : -1f;
+        }
+
+#if SYNTHOS_BURST
+        [BurstCompile(CompileSynchronously = true, FloatMode = FloatMode.Strict, FloatPrecision = FloatPrecision.Standard)]
+#endif
+        private struct TileJob : IJobParallelFor
+        {
+            [ReadOnly]
+            public NativeArray<Color32> Pixels;
+            public int Width;
+            public int Columns;
+
+            [WriteOnly]
+            public NativeArray<float> Scores;
+
+            public void Execute(int t)
+            {
+                Scores[t] = ScoreTile(Pixels, Width, (t % Columns) * TileSize, (t / Columns) * TileSize);
+            }
         }
 
         private static Measurement Compare(

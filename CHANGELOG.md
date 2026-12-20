@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Compressed textures are reused between builds** - Each texture's compressed result is kept in `Library/AvatarCompressorCache/Results` (up to 2 GB, the least recently used are deleted past that). A later build that would compress the same texture the same way (same file, import settings, compressor settings, output size and format, build target, Unity and package version) loads the result instead of resizing, checking and compressing it again. Most outfits of an avatar share their body, face and many clothing textures, so later builds skip most of the work: in a test of two outfits, the second build's compressor step went from 16.3 s to 7.6 s with 17 of 18 textures from the cache. The result is byte-for-byte the texture a fresh compression gives. Textures loaded from the cache are marked `[CACHED]` in the log. Delete the folder to clear it.
+- **Timing per build** - With logging on, each build logs one `[Texture Compressor] Timing` line: the total and each step (source copies, analysis, resize, banding check, compression, saving…), largest first, with how many textures were compressed, kept or loaded from the cache.
+
+### Changed
+
+- **Normal map conversion and the banding check's tile scan run as Burst jobs** - Both went over every pixel in plain C#. They now run on every CPU core, Burst-compiled (the Burst package comes with the VRChat SDK; without it they run as plain jobs): converting a 4096x4096 normal map went from about 1 s to under 20 ms, the tile scan from 280 ms to about 10 ms. The output is the same as before: the normal map conversion was checked on every RGB color for each layout.
+- **Source copies are made in parallel** - The full-quality copies of the source files are imported in one batch, so Unity can import them in parallel where the project allows it, and written as PNG on worker threads. 18 copies took 6.7 s instead of 14.3 s, with byte-for-byte the same files.
+
 ### Fixed
+
+- **Source copies were made again after every platform switch** - They were named after Unity's import hash, which differs per platform, and each platform deleted the others' copies, so switching between PC and mobile re-imported every source file (in one test 12 imports, 18.8 s of a 37.4 s compressor step). They are now named after the file's contents and import settings, and one copy serves every platform (normal maps Unity converts itself keep one per normal map encoding).
 
 - **lilToon alpha-mask bake could make a mesh invisible** - The bake writes the alpha mask into the main texture and turns the mask off, after which lilToon multiplies the result by the main color's alpha. That only matches the original in Multiply mode or when the main color's alpha is 1: in Replace mode with a main color of (0,0,0,0), the mesh disappeared. Replace mode now sets the main color's alpha to 1 after baking (Replace never read it, so nothing changes), Add and Subtract are no longer baked when the main color's alpha isn't 1, and when the main color is animated only Multiply is baked. From upstream (Limitex/avatar-compressor#127).
 - **DXT5/BC7 normal maps could come out flat** - A readable normal map imported as DXT5 or BC7 (or a copy of one a build tool swapped in) could be taken for an RGB normal map, because Unity's import copies G into B instead of padding B to 1 like the detector expected. The layout detection now recognizes that pattern too, also for normal maps with gentle surface detail. This also fixes the same detection in other tools that use the shared texture analysis package. From upstream (Limitex/avatar-compressor#128, #130).

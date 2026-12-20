@@ -35,6 +35,9 @@ namespace dev.limitex.avatar.compressor.editor.texture
         private readonly bool _lilToonBakeEnabled;
         private readonly TextureSourceCache _sourceCache;
 
+        // What every cached result depends on besides the texture (see CompressedResultCache)
+        private readonly string _resultCacheSettings;
+
         // Flag to avoid repeating the same warning for every texture (per-build instance)
         private bool _streamingMipmapsWarningShown;
 
@@ -56,6 +59,11 @@ namespace dev.limitex.avatar.compressor.editor.texture
         {
             _config = config;
             _sourceCache = sourceCache;
+            _resultCacheSettings =
+                EditorJsonUtility.ToJson(config)
+                + "|" + resizeBackendPreference
+                + "|" + (sourceCache != null)
+                + "|" + EditorUserBuildSettings.activeBuildTarget;
 
             // The build passes the frozen settings expanded to slot swaps (FrozenSlotResolver)
             var frozen = frozenTextures != null
@@ -218,7 +226,9 @@ namespace dev.limitex.avatar.compressor.editor.texture
             var referenceList = materialReferences.ToList();
 
             // Clone all materials and update Renderer references
-            var clonedMaterials = MaterialCloner.CloneAndReplace(referenceList);
+            Dictionary<Material, Material> clonedMaterials;
+            using (CompressorTiming.Measure("material clones"))
+                clonedMaterials = MaterialCloner.CloneAndReplace(referenceList);
 
             var clonedMaterialList = clonedMaterials.Values.ToList();
 
@@ -229,19 +239,22 @@ namespace dev.limitex.avatar.compressor.editor.texture
             // layers the bake turned off (e.g. a still-assigned dissolve mask).
             if (_lilToonBakeEnabled)
             {
-                BakeLilToonAdjustments(clonedMaterialList, enableLogging);
+                using (CompressorTiming.Measure("lilToon bake"))
+                    BakeLilToonAdjustments(clonedMaterialList, enableLogging);
             }
 
             // Must run before texture collection so the collector only sees surviving bindings
             // (see UnusedSlotPruner remarks).
             if (_unusedDetectionEnabled)
             {
-                PruneUnusedSlots(clonedMaterialList, enableLogging);
+                using (CompressorTiming.Measure("unused slots"))
+                    PruneUnusedSlots(clonedMaterialList, enableLogging);
             }
 
             // Collect textures from cloned materials
             var textures = new Dictionary<Texture2D, TextureInfo>();
-            _collector.CollectFromMaterials(clonedMaterialList, textures);
+            using (CompressorTiming.Measure("collect"))
+                _collector.CollectFromMaterials(clonedMaterialList, textures);
 
             if (textures.Count == 0)
             {
@@ -259,21 +272,27 @@ namespace dev.limitex.avatar.compressor.editor.texture
 
             // Make full-quality copies of the source files before analysis: the sizes the
             // analysis scales from depend on them.
-            _sourceCache?.Prepare(textures.Keys);
+            using (CompressorTiming.Measure("source copies"))
+                _sourceCache?.Prepare(textures.Keys);
             var baseSizes = new Dictionary<Texture2D, Vector2Int>();
-            foreach (var texture in textures.Keys)
-                baseSizes[texture] = GetBaseSize(texture);
+            using (CompressorTiming.Measure("base sizes"))
+                foreach (var texture in textures.Keys)
+                    baseSizes[texture] = GetBaseSize(texture);
 
-            var densities = _config.LimitByOnAvatarSize
-                ? TexelDensityAnalyzer.Analyze(
-                    GetRenderers(referenceList),
-                    textures,
-                    _config.FaceViewDistance,
-                    _config.BodyViewDistance
-                )
-                : null;
+            Dictionary<Texture2D, TexelDensityInfo> densities;
+            using (CompressorTiming.Measure("on-avatar size"))
+                densities = _config.LimitByOnAvatarSize
+                    ? TexelDensityAnalyzer.Analyze(
+                        GetRenderers(referenceList),
+                        textures,
+                        _config.FaceViewDistance,
+                        _config.BodyViewDistance
+                    )
+                    : null;
 
-            var rawScores = _analyzer.AnalyzeBatch(textures);
+            Dictionary<Texture2D, float> rawScores;
+            using (CompressorTiming.Measure("detail analysis"))
+                rawScores = _analyzer.AnalyzeBatch(textures);
 
             // Iterate inputs, not backend output — see ITextureAnalysisBackend contract.
             var analysisResults = new Dictionary<Texture2D, TextureAnalysisResult>();
@@ -462,6 +481,7 @@ namespace dev.limitex.avatar.compressor.editor.texture
                 )
                 {
                     LogUnchanged(originalTexture, enableLogging, densityNote);
+                    CompressorTiming.Count("kept as imported");
                     continue;
                 }
 
@@ -486,9 +506,52 @@ namespace dev.limitex.avatar.compressor.editor.texture
                     continue;
                 }
 
+                // The same texture compressed with the same inputs in an earlier build: load the
+                // result instead of resizing, checking and compressing it again.
+                string cacheKey = null;
+                Texture2D cachedTexture = null;
+                bool cachedFromSource = false;
+                using (CompressorTiming.Measure("cache read"))
+                {
+                    string contentId = CompressedResultCache.ContentId(originalTexture, _sourceCache);
+                    if (contentId != null)
+                        cacheKey = CompressedResultCache.Key(
+                            contentId,
+                            _resultCacheSettings,
+                            targetSize,
+                            isNormalMap,
+                            sourceFormat,
+                            formatOverride,
+                            formatOnly,
+                            // The detail score varies slightly between runs (GPU rounding):
+                            // key on the formats it picks, the only thing it decides from here
+                            formatSelector.ResolveTargetFormat(sourceFormat, isNormalMap, analysis.NormalizedComplexity, false, formatOverride),
+                            formatSelector.ResolveTargetFormat(sourceFormat, isNormalMap, analysis.NormalizedComplexity, true, formatOverride)
+                        );
+                    if (CompressedResultCache.TryRead(cacheKey, out var cached))
+                    {
+                        if (cached.Keep)
+                        {
+                            CompressorTiming.Count("from cache");
+                            LogUnchanged(originalTexture, enableLogging, densityNote + " [CACHED]");
+                            continue;
+                        }
+                        cachedTexture = CompressedResultCache.ToTexture(cached, originalTexture);
+                        cachedFromSource = cached.FromSource;
+                    }
+                }
+                if (cachedTexture != null)
+                {
+                    CompressorTiming.Count("from cache");
+                    Finish(cachedTexture, cachedFromSource, true);
+                    continue;
+                }
+
                 // Resize from the full-quality source when available (lock acquired and released
                 // inside ResizeSingle). The normal-map layout is read from the same pixels.
-                var source = _sourceCache?.Load(originalTexture);
+                Texture2D source;
+                using (CompressorTiming.Measure("load source"))
+                    source = _sourceCache?.Load(originalTexture);
                 bool fromSource = source != null;
                 NormalMapPreprocessor.SourceLayout sourceLayout;
                 Texture2D resizedTexture = null;
@@ -506,7 +569,7 @@ namespace dev.limitex.avatar.compressor.editor.texture
                         && source.height == targetSize.y
                         && !(isNormalMap && source.isDataSRGB)
                             ? source
-                            : _processor.ResizeSingle(
+                            : ResizeTimed(
                                 fromSource ? source : originalTexture,
                                 targetSize,
                                 isNormalMap
@@ -525,7 +588,9 @@ namespace dev.limitex.avatar.compressor.editor.texture
                 // Original-resolution alpha regions may be lost during downscaling, so checking
                 // the resized output avoids choosing an alpha-capable format (BC7 at 8bpp)
                 // when the compressed texture has no meaningful alpha (DXT1 at 4bpp suffices).
-                bool hasAlpha = TextureFormatSelector.HasSignificantAlpha(resizedTexture);
+                bool hasAlpha;
+                using (CompressorTiming.Measure("alpha check"))
+                    hasAlpha = TextureFormatSelector.HasSignificantAlpha(resizedTexture);
 
                 var targetFormat = formatSelector.ResolveTargetFormat(
                     sourceFormat,
@@ -544,10 +609,12 @@ namespace dev.limitex.avatar.compressor.editor.texture
                     && formatSelector.ChoosesFormat(sourceFormat, formatOverride)
                 )
                 {
-                    var cleanFormat = CompressionArtifactDetector.ChooseCleanFormat(
-                        resizedTexture,
-                        targetFormat
-                    );
+                    TextureFormat cleanFormat;
+                    using (CompressorTiming.Measure("banding check"))
+                        cleanFormat = CompressionArtifactDetector.ChooseCleanFormat(
+                            resizedTexture,
+                            targetFormat
+                        );
                     if (cleanFormat != targetFormat && enableLogging)
                     {
                         Debug.Log(
@@ -567,6 +634,7 @@ namespace dev.limitex.avatar.compressor.editor.texture
                 {
                     UnityEngine.Object.DestroyImmediate(resizedTexture);
                     LogUnchanged(originalTexture, enableLogging, densityNote);
+                    CompressedResultCache.WriteKeep(cacheKey, fromSource);
                     continue;
                 }
 
@@ -582,6 +650,7 @@ namespace dev.limitex.avatar.compressor.editor.texture
                 // restore), in native memory rather than a full-resolution managed array.
                 PixelView originalPixels = default;
                 bool hasOriginalPixels = false;
+                bool usedFallback = false;
                 // isReadable is always true for resizer output (new Texture2D); guard is defensive
                 if (isNormalMap && resizedTexture.isReadable)
                 {
@@ -616,6 +685,7 @@ namespace dev.limitex.avatar.compressor.editor.texture
                                 resizedTexture.Apply(resizedTexture.mipmapCount > 1);
                             }
 
+                            usedFallback = true;
                             if (
                                 !ApplyFallbackCompression(
                                     resizedTexture,
@@ -636,6 +706,20 @@ namespace dev.limitex.avatar.compressor.editor.texture
                     originalPixels.Dispose();
                 }
 
+                CompressorTiming.Count("compressed");
+                // A fallback result came from a failure: compress again next time instead
+                if (!usedFallback)
+                    using (CompressorTiming.Measure("cache write"))
+                        CompressedResultCache.WriteResult(cacheKey, resizedTexture, fromSource);
+                Finish(resizedTexture, fromSource, false);
+                continue;
+
+                // Registers a finished texture (compressed now or loaded from the cache)
+                void Finish(Texture2D result, bool resultFromSource, bool fromCache)
+                {
+                using var finishTimer = CompressorTiming.Measure("finish");
+                var resizedTexture = result;
+                bool fromSource = resultFromSource;
                 resizedTexture.name = originalTexture.name + "_compressed";
 
                 if (enableLogging)
@@ -646,6 +730,8 @@ namespace dev.limitex.avatar.compressor.editor.texture
                             : "";
                     if (formatOnly)
                         frozenInfo += " [FORMAT ONLY]";
+                    if (fromCache)
+                        frozenInfo += " [CACHED]";
                     Debug.Log(
                         $"[{Name}] {originalTexture.name}{(fromSource ? " [SOURCE]" : "")}: "
                             + $"{originalTexture.width}x{originalTexture.height} -> "
@@ -680,8 +766,10 @@ namespace dev.limitex.avatar.compressor.editor.texture
                 }
 
                 processedTextures[originalTexture] = resizedTexture;
+                }
             }
 
+            CompressedResultCache.TrimIfWritten();
             if (enableLogging)
             {
                 LogSummary(textures, processedTextures);
@@ -986,20 +1074,22 @@ namespace dev.limitex.avatar.compressor.editor.texture
             {
                 if (isNormalMap)
                 {
-                    _normalMapPreprocessor.PrepareForCompression(
-                        texture,
-                        sourceFormat,
-                        targetFormat,
-                        preserveAlpha,
-                        sourceLayout
-                    );
+                    using (CompressorTiming.Measure("normal map prep"))
+                        _normalMapPreprocessor.PrepareForCompression(
+                            texture,
+                            sourceFormat,
+                            targetFormat,
+                            preserveAlpha,
+                            sourceLayout
+                        );
                 }
 
-                EditorUtility.CompressTexture(
-                    texture,
-                    targetFormat,
-                    TextureCompressionQuality.Best
-                );
+                using (CompressorTiming.Measure("compress (Unity)"))
+                    EditorUtility.CompressTexture(
+                        texture,
+                        targetFormat,
+                        TextureCompressionQuality.Best
+                    );
                 return true;
             }
             catch (System.Exception e)
@@ -1058,6 +1148,12 @@ namespace dev.limitex.avatar.compressor.editor.texture
                 );
                 return false;
             }
+        }
+
+        private Texture2D ResizeTimed(Texture2D texture, Vector2Int size, bool isNormalMap)
+        {
+            using (CompressorTiming.Measure("resize"))
+                return _processor.ResizeSingle(texture, size, isNormalMap);
         }
 
         private static long GetUploadedSize(Texture2D texture)

@@ -1,3 +1,9 @@
+using System;
+#if SYNTHOS_BURST
+using Unity.Burst;
+#endif
+using Unity.Collections;
+using Unity.Jobs;
 using UnityEngine;
 
 namespace Synthos.TextureAnalysis
@@ -111,59 +117,117 @@ namespace Synthos.TextureAnalysis
 
             bool isRgbSource = sourceChannelLayout == NormalChannelLayout.RGB;
 
-            for (int i = 0; i < pixels.Length; i++)
+            if (!BurstKernels.Run(() =>
+                new ConvertJob
+                {
+                    Pixels = pixels,
+                    SourceLayout = (int)sourceChannelLayout,
+                    TargetLayout = (int)targetLayout,
+                    IsRgbSource = isRgbSource,
+                }.Schedule(pixels.Length, 16384).Complete()))
             {
-                var pixel = pixels[i];
-                byte sourceAlpha = pixel.a;
-
-                float x,
-                    y,
-                    originalZ;
-                ReadNormalChannels(pixel, sourceChannelLayout, out x, out y, out originalZ);
-
-                float xySqr = x * x + y * y;
-                float z;
-                float xyzSqr = xySqr + originalZ * originalZ;
-
-                if (
-                    isRgbSource
-                    && xyzSqr > MinRenormalizeLengthSqr
-                    && xyzSqr < MaxRenormalizeLengthSqr
-                )
+                for (int i = 0; i < pixels.Length; i++)
                 {
-                    // RGB sources store all three components. Resizing averages neighbouring
-                    // vectors, which shortens them; normalizing keeps the averaged direction,
-                    // whereas rebuilding Z from the shortened XY would flatten the surface.
-                    float invLength = 1f / Mathf.Sqrt(xyzSqr);
-                    x *= invLength;
-                    y *= invLength;
-                    z = originalZ * invLength;
+                    var pixel = pixels[i];
+                    ConvertPixel(ref pixel, sourceChannelLayout, targetLayout, isRgbSource);
+                    pixels[i] = pixel;
                 }
-                else if (xySqr < 1f)
-                {
-                    // Normal case: reconstruct Z from unit sphere constraint.
-                    // The resulting vector (x, y, z) is unit-length by construction,
-                    // so the second Sqrt for normalization is unnecessary.
-                    z = Mathf.Sqrt(1f - xySqr);
-                    if (isRgbSource && originalZ < 0f)
-                        z = -z;
-                }
-                else
-                {
-                    // Degenerate case: XY exceeds unit circle due to quantization.
-                    // Reset to flat normal (standard convention for degenerate normals).
-                    x = 0f;
-                    y = 0f;
-                    z = 1f;
-                }
-
-                WriteNormalChannels(ref pixel, targetLayout, x, y, z, sourceAlpha);
-                pixels[i] = pixel;
             }
 
             if (!direct)
                 texture.SetPixels32(pixels.ToArray());
             texture.Apply();
+        }
+
+        /// <summary>
+        /// One pixel of <see cref="PrepareForCompression"/>. Shared by the Burst job and the
+        /// plain loop, so both give the same bytes.
+        /// </summary>
+        /// <remarks>
+        /// Each step is worked out in double and stored as float, spelled out: Mono does float
+        /// math that way on its own and Burst does not, and a value landing right on a byte
+        /// boundary (a few pixels per million) would otherwise round differently between them.
+        /// Spelled out, both give the bytes this conversion always gave.
+        /// </remarks>
+        private static void ConvertPixel(
+            ref Color32 pixel,
+            NormalChannelLayout sourceChannelLayout,
+            NormalChannelLayout targetLayout,
+            bool isRgbSource
+        )
+        {
+            byte sourceAlpha = pixel.a;
+
+            float x,
+                y,
+                originalZ;
+            ReadNormalChannels(pixel, sourceChannelLayout, out x, out y, out originalZ);
+
+            float xySqr = (float)((double)x * x + (double)y * y);
+            float z;
+            float xyzSqr = (float)(xySqr + (double)originalZ * originalZ);
+
+            if (
+                isRgbSource
+                && xyzSqr > MinRenormalizeLengthSqr
+                && xyzSqr < MaxRenormalizeLengthSqr
+            )
+            {
+                // RGB sources store all three components. Resizing averages neighbouring
+                // vectors, which shortens them; normalizing keeps the averaged direction,
+                // whereas rebuilding Z from the shortened XY would flatten the surface.
+                float invLength = (float)(1.0 / Sqrt(xyzSqr));
+                x = (float)((double)x * invLength);
+                y = (float)((double)y * invLength);
+                z = (float)((double)originalZ * invLength);
+            }
+            else if (xySqr < 1f)
+            {
+                // Normal case: reconstruct Z from unit sphere constraint.
+                // The resulting vector (x, y, z) is unit-length by construction,
+                // so the second Sqrt for normalization is unnecessary.
+                z = Sqrt((float)(1.0 - xySqr));
+                if (isRgbSource && originalZ < 0f)
+                    z = -z;
+            }
+            else
+            {
+                // Degenerate case: XY exceeds unit circle due to quantization.
+                // Reset to flat normal (standard convention for degenerate normals).
+                x = 0f;
+                y = 0f;
+                z = 1f;
+            }
+
+            WriteNormalChannels(ref pixel, targetLayout, x, y, z, sourceAlpha);
+        }
+
+        // Mathf.Sqrt: the square root in double, stored as float
+        private static float Sqrt(float value) => (float)Math.Sqrt(value);
+
+        private static float Unpack(byte channel) => (float)(channel / 255.0 * 2.0 - 1.0);
+
+        private static byte Pack(float value) =>
+            (byte)Mathf.Clamp((float)((value * 0.5 + 0.5) * 255.0), 0f, 255f);
+
+        // Burst-compiled where the Burst package is installed (every VRChat project); a plain
+        // job otherwise. Strict float mode: no reordering, so the bytes match the plain loop.
+#if SYNTHOS_BURST
+        [BurstCompile(CompileSynchronously = true, FloatMode = FloatMode.Strict, FloatPrecision = FloatPrecision.Standard)]
+#endif
+        private struct ConvertJob : IJobParallelFor
+        {
+            public NativeArray<Color32> Pixels;
+            public int SourceLayout;
+            public int TargetLayout;
+            public bool IsRgbSource;
+
+            public void Execute(int i)
+            {
+                var pixel = Pixels[i];
+                ConvertPixel(ref pixel, (NormalChannelLayout)SourceLayout, (NormalChannelLayout)TargetLayout, IsRgbSource);
+                Pixels[i] = pixel;
+            }
         }
 
         private enum NormalChannelLayout
@@ -231,22 +295,22 @@ namespace Synthos.TextureAnalysis
             switch (layout)
             {
                 case NormalChannelLayout.RG:
-                    x = (pixel.r / 255f) * 2f - 1f;
-                    y = (pixel.g / 255f) * 2f - 1f;
+                    x = Unpack(pixel.r);
+                    y = Unpack(pixel.g);
                     originalZ = 0f;
                     break;
 
                 case NormalChannelLayout.AG:
-                    x = (pixel.a / 255f) * 2f - 1f;
-                    y = (pixel.g / 255f) * 2f - 1f;
+                    x = Unpack(pixel.a);
+                    y = Unpack(pixel.g);
                     originalZ = 0f;
                     break;
 
                 case NormalChannelLayout.RGB:
                 default:
-                    x = (pixel.r / 255f) * 2f - 1f;
-                    y = (pixel.g / 255f) * 2f - 1f;
-                    originalZ = (pixel.b / 255f) * 2f - 1f;
+                    x = Unpack(pixel.r);
+                    y = Unpack(pixel.g);
+                    originalZ = Unpack(pixel.b);
                     break;
             }
         }
@@ -269,9 +333,9 @@ namespace Synthos.TextureAnalysis
             byte sourceAlpha
         )
         {
-            byte encodedX = (byte)Mathf.Clamp((x * 0.5f + 0.5f) * 255f, 0f, 255f);
-            byte encodedY = (byte)Mathf.Clamp((y * 0.5f + 0.5f) * 255f, 0f, 255f);
-            byte encodedZ = (byte)Mathf.Clamp((z * 0.5f + 0.5f) * 255f, 0f, 255f);
+            byte encodedX = Pack(x);
+            byte encodedY = Pack(y);
+            byte encodedZ = Pack(z);
 
             switch (layout)
             {

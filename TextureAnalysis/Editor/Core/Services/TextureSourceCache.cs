@@ -2,8 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using UnityEditor;
+using UnityEditor.Build;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 
 namespace Synthos.TextureAnalysis
 {
@@ -17,8 +24,10 @@ namespace Synthos.TextureAnalysis
     /// A source texture is made by copying the image file into a temporary folder and importing
     /// the copy uncompressed with the creator's other import settings (normal-map conversion,
     /// alpha handling, color space). The pixels are saved as a lossless PNG in
-    /// <c>Library/AvatarCompressorCache</c>, keyed by the asset's GUID and dependency hash,
-    /// and the temporary import is deleted. Later builds load the PNG directly.
+    /// <c>Library/AvatarCompressorCache</c>, keyed by the asset's GUID, the image file's
+    /// contents and those import settings, and the temporary import is deleted. Later builds
+    /// load the PNG directly. The key leaves out the build platform (Unity's dependency hash
+    /// changes with it), so switching between PC and mobile reuses the same copies.
     /// </para>
     /// <para>
     /// The original asset and its import settings are never modified. Textures without a
@@ -32,7 +41,7 @@ namespace Synthos.TextureAnalysis
         internal const int MaxSourceSize = 4096;
 
         // Bump when the cached PNG contents change meaning, to invalidate old entries.
-        private const string CacheVersion = "1";
+        private const string CacheVersion = "2";
 
         /// <summary>Where source files are imported while a build runs, unless the caller picks one.</summary>
         internal const string DefaultImportFolder = "Assets/_TextureAnalysisTemp";
@@ -140,6 +149,13 @@ namespace Synthos.TextureAnalysis
                 Directory.Delete(CacheFolder, true);
         }
 
+        /// <summary>The cached source copy prepared for a texture, if there is one.</summary>
+        internal bool TryGetCachePath(Texture2D texture, out string cachePath)
+        {
+            cachePath = null;
+            return texture != null && _cachePaths.TryGetValue(texture, out cachePath) && File.Exists(cachePath);
+        }
+
         /// <summary>
         /// Returns the size of the cached source texture, read from the PNG header without
         /// decoding it. Returns false if no source is cached for the texture.
@@ -198,7 +214,7 @@ namespace Synthos.TextureAnalysis
                 if (!TryGetImporter(texture, out string path, out var importer))
                     continue;
 
-                string cachePath = GetCachePath(path);
+                string cachePath = GetCachePath(path, importer);
                 if (File.Exists(cachePath))
                     _cachePaths[texture] = cachePath;
                 else
@@ -319,6 +335,20 @@ namespace Synthos.TextureAnalysis
                 && !importer.flipGreenChannel;
         }
 
+        // The copies are imported together so Unity can import them in parallel, in its import
+        // worker processes when the project allows it. Workers don't share this editor's
+        // memory, so each copy carries everything its import needs: the original's .meta (its
+        // import settings, under a new GUID) and a marker in its file name that
+        // SourceImportPostprocessor recognises.
+        internal const string CopyMarker = ".synsrc";
+        internal const string RawNormalCopyMarker = ".synsrc-raw";
+
+        // Below this many copies, starting import workers costs more than it saves.
+        private const int MinParallelImports = 3;
+
+        // Pixels waiting to be written as PNG at once (4096x4096 RGBA is 64 MB)
+        private const long MaxPendingWriteBytes = 512L * 1024 * 1024;
+
         private void Generate(
             List<(
                 Texture2D Texture,
@@ -332,20 +362,20 @@ namespace Synthos.TextureAnalysis
             EnsureFolder(_importFolder);
 
             var importPaths = new List<(int Job, string Path)>();
-
-            AssetDatabase.StartAssetEditing();
             try
             {
                 for (int i = 0; i < jobs.Count; i++)
                 {
                     var job = jobs[i];
                     string guid = AssetDatabase.AssetPathToGUID(job.SourcePath);
+                    string marker = UsesRawNormalImport(job.Importer) ? RawNormalCopyMarker : CopyMarker;
                     string importPath =
-                        $"{_importFolder}/{guid}{Path.GetExtension(job.SourcePath)}";
+                        $"{_importFolder}/{guid}{marker}{Path.GetExtension(job.SourcePath)}";
 
                     try
                     {
                         File.Copy(ToFullPath(job.SourcePath), ToFullPath(importPath), true);
+                        CopyMeta(job.SourcePath, importPath);
                     }
                     catch (Exception ex)
                     {
@@ -354,48 +384,133 @@ namespace Synthos.TextureAnalysis
                         );
                         continue;
                     }
-
-                    var settings = new TextureImporterSettings();
-                    job.Importer.ReadTextureSettings(settings);
-                    SourceImportPostprocessor.Pending[importPath] = (
-                        settings,
-                        UsesRawNormalImport(job.Importer)
-                    );
-                    AssetDatabase.ImportAsset(
-                        importPath,
-                        ImportAssetOptions.ForceSynchronousImport
-                    );
                     importPaths.Add((i, importPath));
                 }
+
+                ImportCopies(importPaths.Select(p => p.Path).ToList());
+                WriteCaches(jobs, importPaths);
             }
             finally
             {
-                AssetDatabase.StopAssetEditing();
-            }
-
-            try
-            {
-                foreach (var (jobIndex, importPath) in importPaths)
-                {
-                    var job = jobs[jobIndex];
-                    if (WriteCache(importPath, job.CachePath, job.Texture.name))
-                    {
-                        DeleteOldVersions(job.CachePath);
-                        _cachePaths[job.Texture] = job.CachePath;
-                    }
-                }
-            }
-            finally
-            {
-                foreach (var (_, importPath) in importPaths)
-                    SourceImportPostprocessor.Pending.Remove(importPath);
-
                 AssetDatabase.DeleteAsset(_importFolder);
             }
         }
 
-        private static bool WriteCache(string importPath, string cachePath, string textureName)
+        // The original's .meta under a new GUID: the copy imports with the original's settings.
+        private static void CopyMeta(string sourcePath, string importPath)
         {
+            string meta = File.ReadAllText(ToFullPath(sourcePath) + ".meta");
+            var guidLine = new Regex(@"^guid: [0-9a-fA-F]{32}", RegexOptions.Multiline);
+            if (!guidLine.IsMatch(meta))
+                throw new InvalidDataException("no GUID in its .meta file");
+            meta = guidLine.Replace(meta, "guid: " + GUID.Generate(), 1);
+            // No platform overrides (a new importer has none) and no asset bundle
+            meta = Regex.Replace(meta, @"^(\s*)overridden: 1\s*$", "$1overridden: 0", RegexOptions.Multiline);
+            meta = Regex.Replace(meta, @"^(\s*assetBundle(?:Name|Variant):).*$", "$1", RegexOptions.Multiline);
+            File.WriteAllText(ToFullPath(importPath) + ".meta", meta);
+        }
+
+        private static void ImportCopies(List<string> paths)
+        {
+            if (paths.Count == 0)
+                return;
+
+            if (paths.Count >= MinParallelImports)
+            {
+                // One refresh imports every new copy; out of process, textures import in parallel
+                var mode = EditorSettings.refreshImportMode;
+                try
+                {
+                    EditorSettings.refreshImportMode = AssetDatabase.RefreshImportMode.OutOfProcessPerQueue;
+                    AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[Avatar Compressor] Parallel source import failed, importing one at a time: {ex.Message}");
+                }
+                finally
+                {
+                    EditorSettings.refreshImportMode = mode;
+                }
+            }
+
+            // Anything the refresh didn't import (few copies, or a refresh held back by asset
+            // editing elsewhere), or imported without the copy settings, is imported here, one
+            // at a time
+            foreach (string path in paths)
+            {
+                var copy = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
+                if (copy != null && copy.isReadable && copy.mipmapCount == 1)
+                    continue;
+                AssetDatabase.ImportAsset(
+                    path,
+                    ImportAssetOptions.ForceSynchronousImport | (copy != null ? ImportAssetOptions.ForceUpdate : 0)
+                );
+            }
+        }
+
+        // Reads each imported copy here (Unity objects are main-thread only) and writes the PNGs
+        // on worker threads.
+        private void WriteCaches(
+            List<(Texture2D Texture, string SourcePath, TextureImporter Importer, string CachePath)> jobs,
+            List<(int Job, string Path)> importPaths
+        )
+        {
+            var pending = new List<(int Job, long Bytes, Task<string> Write)>();
+            long pendingBytes = 0;
+
+            void Finish((int Job, long Bytes, Task<string> Write) entry)
+            {
+                var job = jobs[entry.Job];
+                string error;
+                try
+                {
+                    error = entry.Write.Result;
+                }
+                catch (AggregateException ex)
+                {
+                    error = ex.InnerException?.Message ?? ex.Message;
+                }
+                if (error == null)
+                {
+                    DeleteOldVersions(job.CachePath);
+                    _cachePaths[job.Texture] = job.CachePath;
+                }
+                else
+                {
+                    Debug.LogWarning(
+                        $"[Avatar Compressor] Could not cache source of '{job.Texture.name}': {error}"
+                    );
+                }
+            }
+
+            foreach (var (jobIndex, importPath) in importPaths)
+            {
+                var job = jobs[jobIndex];
+                if (!TryReadCopy(importPath, job.Texture.name, out byte[] rgba, out int width, out int height))
+                    continue;
+
+                while (pending.Count > 0 && pendingBytes + rgba.Length > MaxPendingWriteBytes)
+                {
+                    Finish(pending[0]);
+                    pendingBytes -= pending[0].Bytes;
+                    pending.RemoveAt(0);
+                }
+
+                string cachePath = job.CachePath;
+                var write = Task.Run(() => WritePng(rgba, width, height, cachePath));
+                pending.Add((jobIndex, rgba.Length, write));
+                pendingBytes += rgba.Length;
+            }
+
+            foreach (var entry in pending)
+                Finish(entry);
+        }
+
+        private static bool TryReadCopy(string importPath, string textureName, out byte[] rgba, out int width, out int height)
+        {
+            rgba = null;
+            width = height = 0;
             var imported = AssetDatabase.LoadAssetAtPath<Texture2D>(importPath);
             if (imported == null || !imported.isReadable)
             {
@@ -406,22 +521,27 @@ namespace Synthos.TextureAnalysis
                 return false;
             }
 
-            // Re-pack into RGBA32: the uncompressed import may be RGB24, R8 or Alpha8.
-            var rgba = new Texture2D(
-                imported.width,
-                imported.height,
-                TextureFormat.RGBA32,
-                false,
-                !imported.isDataSRGB
-            );
+            width = imported.width;
+            height = imported.height;
             try
             {
+                // Re-pack into RGBA32: the uncompressed import may be RGB24, R8 or Alpha8.
                 if (imported.format == TextureFormat.RGBA32)
-                    rgba.GetPixelData<Color32>(0).CopyFrom(imported.GetPixelData<Color32>(0));
+                {
+                    rgba = imported.GetPixelData<byte>(0).ToArray();
+                }
                 else
-                    rgba.SetPixels32(imported.GetPixels32());
-                rgba.Apply(false);
-                File.WriteAllBytes(cachePath, rgba.EncodeToPNG());
+                {
+                    var pixels = imported.GetPixels32();
+                    rgba = new byte[pixels.Length * 4];
+                    for (int i = 0, j = 0; i < pixels.Length; i++, j += 4)
+                    {
+                        rgba[j] = pixels[i].r;
+                        rgba[j + 1] = pixels[i].g;
+                        rgba[j + 2] = pixels[i].b;
+                        rgba[j + 3] = pixels[i].a;
+                    }
+                }
                 return true;
             }
             catch (Exception ex)
@@ -433,7 +553,37 @@ namespace Synthos.TextureAnalysis
             }
             finally
             {
-                UnityEngine.Object.DestroyImmediate(rgba);
+                // The copies are deleted with their folder; free their pixels now
+                Resources.UnloadAsset(imported);
+            }
+        }
+
+        // Worker thread: encodes and writes one cached source. Returns an error, or null.
+        private static string WritePng(byte[] rgba, int width, int height, string cachePath)
+        {
+            string temp = cachePath + ".tmp";
+            try
+            {
+                byte[] png = ImageConversion.EncodeArrayToPNG(
+                    rgba,
+                    GraphicsFormat.R8G8B8A8_UNorm,
+                    (uint)width,
+                    (uint)height
+                );
+                File.WriteAllBytes(temp, png);
+                if (File.Exists(cachePath))
+                    File.Delete(cachePath);
+                File.Move(temp, cachePath);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    File.Delete(temp);
+                }
+                catch (Exception) { }
+                return ex.Message;
             }
         }
 
@@ -468,21 +618,104 @@ namespace Synthos.TextureAnalysis
             return File.Exists(ToFullPath(path));
         }
 
-        private static string GetCachePath(string assetPath)
+        // File name: {guid}_{key}_{variant}_v{CacheVersion}.png. The key covers everything that
+        // changes the copy's pixels; the variant is "any", or the normal-map encoding for normal
+        // maps Unity converts itself, whose pixel layout follows the platform.
+        private static string GetCachePath(string assetPath, TextureImporter importer)
         {
             string guid = AssetDatabase.AssetPathToGUID(assetPath);
-            Hash128 hash = AssetDatabase.GetAssetDependencyHash(assetPath);
-            return Path.Combine(CacheFolder, $"{guid}_{hash}_v{CacheVersion}.png");
+            string key = Hash(
+                FileContentHash(ToFullPath(assetPath))
+                    + "|" + SettingsKey(importer)
+                    + "|" + UsesRawNormalImport(importer)
+                    + "|" + MaxSourceSize
+            );
+            return Path.Combine(CacheFolder, $"{guid}_{key}_{Variant(importer)}_v{CacheVersion}.png");
+        }
+
+        private static string Variant(TextureImporter importer)
+        {
+            if (importer.textureType != TextureImporterType.NormalMap || UsesRawNormalImport(importer))
+                return "any";
+            var group = BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget);
+            return "nm" + (int)PlayerSettings.GetNormalMapEncoding(NamedBuildTarget.FromBuildTargetGroup(group));
+        }
+
+        // The importer's general settings (not its per-platform ones, which the copy doesn't use)
+        private static string SettingsKey(TextureImporter importer)
+        {
+            var settings = new TextureImporterSettings();
+            importer.ReadTextureSettings(settings);
+            var sb = new StringBuilder();
+            foreach (var p in typeof(TextureImporterSettings)
+                         .GetProperties(BindingFlags.Instance | BindingFlags.Public)
+                         .Where(p => p.CanRead && p.GetIndexParameters().Length == 0)
+                         .OrderBy(p => p.Name, StringComparer.Ordinal))
+            {
+                if (p.GetCustomAttribute<ObsoleteAttribute>() != null)
+                    continue;
+                object value;
+                try
+                {
+                    value = p.GetValue(settings);
+                }
+                catch (Exception)
+                {
+                    continue;
+                }
+                if (value == null || value is string || value.GetType().IsPrimitive || value.GetType().IsEnum
+                    || value is Vector2 || value is Vector4)
+                    sb.Append(p.Name).Append('=').Append(Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)).Append(';');
+            }
+            return sb.ToString();
+        }
+
+        // Hashing a big image once per editor session: later builds reuse it while the file's
+        // size and write time are unchanged
+        private static readonly Dictionary<string, (long Length, long Ticks, string Hash)> s_fileHashes =
+            new Dictionary<string, (long, long, string)>(StringComparer.OrdinalIgnoreCase);
+
+        private static string FileContentHash(string fullPath)
+        {
+            var info = new FileInfo(fullPath);
+            long length = info.Length, ticks = info.LastWriteTimeUtc.Ticks;
+            if (s_fileHashes.TryGetValue(fullPath, out var known) && known.Length == length && known.Ticks == ticks)
+                return known.Hash;
+            string hash;
+            using (var md5 = MD5.Create())
+            using (var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20))
+                hash = Hex(md5.ComputeHash(stream));
+            s_fileHashes[fullPath] = (length, ticks, hash);
+            return hash;
+        }
+
+        private static string Hash(string text)
+        {
+            using (var md5 = MD5.Create())
+                return Hex(md5.ComputeHash(Encoding.UTF8.GetBytes(text)));
+        }
+
+        private static string Hex(byte[] bytes)
+        {
+            var sb = new StringBuilder(bytes.Length * 2);
+            foreach (byte b in bytes)
+                sb.Append(b.ToString("x2"));
+            return sb.ToString();
         }
 
         private static void DeleteOldVersions(string currentPath)
         {
             string name = Path.GetFileName(currentPath);
             string guidPrefix = name.Substring(0, name.IndexOf('_') + 1);
+            string variantSuffix = name.Substring(name.LastIndexOf('_', name.LastIndexOf('_') - 1));
 
             foreach (string file in Directory.GetFiles(CacheFolder, guidPrefix + "*.png"))
             {
-                if (!string.Equals(file, currentPath, StringComparison.OrdinalIgnoreCase))
+                // Other variants (the same normal map on the other platform family) are kept
+                string other = Path.GetFileName(file);
+                bool olderFormat = !other.EndsWith($"_v{CacheVersion}.png", StringComparison.OrdinalIgnoreCase);
+                bool sameVariant = other.EndsWith(variantSuffix, StringComparison.OrdinalIgnoreCase);
+                if ((olderFormat || sameVariant) && !string.Equals(file, currentPath, StringComparison.OrdinalIgnoreCase))
                 {
                     try
                     {
@@ -519,22 +752,16 @@ namespace Synthos.TextureAnalysis
     /// </summary>
     internal sealed class SourceImportPostprocessor : AssetPostprocessor
     {
-        internal static readonly Dictionary<
-            string,
-            (TextureImporterSettings Settings, bool RawNormal)
-        > Pending = new Dictionary<string, (TextureImporterSettings, bool)>(
-            StringComparer.OrdinalIgnoreCase
-        );
-
+        // Stateless (only the file name decides) so it works in import worker processes too
         private void OnPreprocessTexture()
         {
-            if (!Pending.TryGetValue(assetPath, out var entry))
+            string name = Path.GetFileNameWithoutExtension(assetPath);
+            bool rawNormal = name.EndsWith(TextureSourceCache.RawNormalCopyMarker, StringComparison.Ordinal);
+            if (!rawNormal && !name.EndsWith(TextureSourceCache.CopyMarker, StringComparison.Ordinal))
                 return;
 
             var importer = (TextureImporter)assetImporter;
-            importer.SetTextureSettings(entry.Settings);
-
-            if (entry.RawNormal)
+            if (rawNormal)
             {
                 importer.textureType = TextureImporterType.Default;
                 importer.sRGBTexture = false;
@@ -546,6 +773,12 @@ namespace Synthos.TextureAnalysis
             importer.maxTextureSize = TextureSourceCache.MaxSourceSize;
             importer.textureCompression = TextureImporterCompression.Uncompressed;
             importer.crunchedCompression = false;
+
+            // As a new importer would have it (platform overrides are dropped from the copied .meta)
+            var defaults = importer.GetDefaultPlatformTextureSettings();
+            defaults.resizeAlgorithm = TextureResizeAlgorithm.Mitchell;
+            defaults.format = TextureImporterFormat.Automatic;
+            importer.SetPlatformTextureSettings(defaults);
         }
     }
 }
